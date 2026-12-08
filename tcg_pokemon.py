@@ -4,9 +4,7 @@
 
 from bs4 import BeautifulSoup
 from currex import USD, EUR
-from datetime import datetime
 from google.colab import files
-from openpyxl import load_workbook
 import csv
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -28,91 +26,119 @@ uploaded = files.upload()
 # Obtención del nombre del archivo.
 nombre_archivo = list(uploaded.keys())[0]
 
-# Lectura del archivo CSV y creación del diccionario.
-diccionario_datos = {}
+# Lectura del archivo CSV. Se usa una lista (no un diccionario) para conservar
+# las URLs repetidas, p. ej. varias copias de la misma carta.
+# 'utf-8-sig' elimina el BOM que añade Excel al exportar a CSV.
+registros = []
 
-with open(nombre_archivo, 'r', encoding = 'utf-8') as file:
+with open(nombre_archivo, 'r', encoding = 'utf-8-sig') as file:
   reader = csv.DictReader(file)
   for fila in reader:
-    url = fila['url']
+    url = (fila.get('url') or '').strip()
+    if not url:
+      continue
     # El campo 'price' es opcional: si no existe o está vacío, se guarda None.
-    price = fila.get('price', '').strip()
-    diccionario_datos[url] = float(price) if price else None
+    price = (fila.get('price') or '').strip()
+    registros.append((url, float(price) if price else None))
 
-print(f"Se han cargado {len(diccionario_datos)} registros")
+print(f"Se han cargado {len(registros)} registros")
 
 lista_cartas = []
 
-for i, url in enumerate(diccionario_datos.keys()):
+for i, (url, precio_compra) in enumerate(registros):
+  # Pausa entre peticiones, también tras un error, para no sobrecargar el servidor.
+  if i > 0:
+    time.sleep(1)
+    print("--------------------------------------------------")
+
   print(f"Procesando URL: {url}")
 
   # Petición.
-  response = requests.get(url)
+  try:
+    response = requests.get(url, timeout = 15)
+  except requests.RequestException as e:
+    print(f"Error de conexión: {e}")
+    continue
 
-  if response.status_code == 200:
-    html_content = response.text
-    print("HTML obtenido correctamente")
-
-    soup = BeautifulSoup(html_content, 'html.parser')
-
-    # Nombre.
-    h1 = soup.find('h1', id='product_name')
-    nombre = h1.contents[0].strip()
-
-    # Precio de venta (scraping).
-    precio = soup.find('td', class_='price js-price')
-    precio_texto = precio.text.replace(',', '').strip()
-    precio_numerico = re.findall(r'[\d.]+', precio_texto)
-    precio_venta = float(precio_numerico[0])
-    precio_venta = USD(precio_venta).to(EUR)
-
-    # Almacenamiento (precio_compra puede ser None).
-    carta = Carta(nombre, precio_venta, diccionario_datos[url], url)
-    lista_cartas.append(carta)
-
-    if i < len(diccionario_datos.keys()) - 1:
-      time.sleep(1)
-      print("--------------------------------------------------")
-
-  else:
+  if response.status_code != 200:
     print(f"Error: {response.status_code}")
+    continue
 
+  print("HTML obtenido correctamente")
+  soup = BeautifulSoup(response.text, 'html.parser')
+
+  # Nombre.
+  h1 = soup.find('h1', id='product_name')
+  if h1 is None or not h1.contents:
+    print("Error: no se ha encontrado el nombre de la carta")
+    continue
+  nombre = str(h1.contents[0]).strip()
+
+  # Precio de venta (scraping).
+  precio = soup.find('td', class_='price js-price')
+  if precio is None:
+    print("Error: no se ha encontrado el precio de la carta")
+    continue
+  precio_texto = precio.text.replace(',', '').strip()
+  precio_numerico = re.findall(r'\d+(?:\.\d+)?', precio_texto)
+  if not precio_numerico:
+    print(f"Error: precio no disponible ('{precio_texto}')")
+    continue
+  precio_venta = USD(float(precio_numerico[0])).to(EUR)
+
+  # Almacenamiento (precio_compra puede ser None).
+  lista_cartas.append(Carta(nombre, precio_venta, precio_compra, url))
+
+# Se indican las columnas para que el DataFrame las tenga aunque no haya cartas.
 df = pd.DataFrame([{
   'nombre': carta.nombre,
   'precio_venta': round(float(str(carta.precio_venta).replace(" EUR", "").strip()), 2),
   'precio_compra': carta.precio_compra,
   'url': carta.url
-} for carta in lista_cartas])
+} for carta in lista_cartas], columns = ['nombre', 'precio_venta', 'precio_compra', 'url'])
 
 df_ordenado = df.sort_values('precio_venta', ascending = False)
 df_ordenado
 
 # Totales y gráfica.
-total_venta = df['precio_venta'].sum()
-tiene_compra = df['precio_compra'].notna().any()
-
-if tiene_compra:
-  total_compra = df['precio_compra'].sum()
-  beneficio = total_venta - total_compra
-
-  etiquetas = ['Total Compra', 'Total Venta']
-  valores = [total_compra, total_venta]
-  colores = ['lightcoral', 'lightgreen']
-  titulo = f'Beneficio: {beneficio:.2f} EUR'
+if df.empty:
+  print("No se ha podido obtener ninguna carta: no hay datos para la gráfica.")
 else:
-  # Sin precios de compra: solo mostrar el valor total.
-  etiquetas = ['Total Venta']
-  valores = [total_venta]
-  colores = ['lightgreen']
-  titulo = f'Valor total de la colección: {total_venta:.2f} EUR'
+  total_venta = df['precio_venta'].sum()
+  con_compra = df[df['precio_compra'].notna()]
 
-# Gráfica.
-plt.figure(figsize=(15, 1))
-plt.barh(etiquetas, valores, color = colores)
-plt.title(titulo)
-plt.xlim(0, max(valores) * 1.1)
+  if not con_compra.empty:
+    # El beneficio solo se calcula con las cartas que tienen precio de compra.
+    total_compra = con_compra['precio_compra'].sum()
+    total_venta_con_compra = con_compra['precio_venta'].sum()
+    beneficio = total_venta_con_compra - total_compra
 
-for index, value in enumerate(valores):
-  plt.text(value, index, f'{value:.2f} EUR', va = 'center')
+    etiquetas = ['Total Compra', 'Total Venta']
+    valores = [total_compra, total_venta_con_compra]
+    colores = ['lightcoral', 'lightgreen']
+    titulo = f'Beneficio: {beneficio:.2f} EUR'
 
-plt.show()
+    sin_compra = len(df) - len(con_compra)
+    if sin_compra > 0:
+      # Hay cartas sin precio de compra: se muestra además el valor total.
+      etiquetas.append('Valor total colección')
+      valores.append(total_venta)
+      colores.append('lightblue')
+      titulo += f' ({sin_compra} carta(s) sin precio de compra excluidas del beneficio)'
+  else:
+    # Sin precios de compra: solo mostrar el valor total.
+    etiquetas = ['Total Venta']
+    valores = [total_venta]
+    colores = ['lightgreen']
+    titulo = f'Valor total de la colección: {total_venta:.2f} EUR'
+
+  # Gráfica.
+  plt.figure(figsize=(15, 0.5 + 0.5 * len(etiquetas)))
+  plt.barh(etiquetas, valores, color = colores)
+  plt.title(titulo)
+  plt.xlim(0, max(valores) * 1.1)
+
+  for index, value in enumerate(valores):
+    plt.text(value, index, f'{value:.2f} EUR', va = 'center')
+
+  plt.show()

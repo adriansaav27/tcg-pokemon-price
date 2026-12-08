@@ -27,7 +27,6 @@ Asegúrate de instalar las siguientes dependencias antes de ejecutar el script:
 pip install currex
 pip install beautifulsoup4
 pip install pandas
-pip install openpyxl
 ```
 
 ---
